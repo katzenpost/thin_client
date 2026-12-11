@@ -165,8 +165,9 @@ fn doc_epoch(doc: &BTreeMap<Value, Value>) -> Option<u64> {
 }
 
 /// Inserts a document into the epoch-keyed cache, then evicts every entry
-/// older than the last `MAX_CACHED_EPOCHS` epochs so that a long-running
-/// client cannot accumulate documents without bound.
+/// more than `MAX_CACHED_EPOCHS` epochs older than the newest cached one,
+/// so that a long-running client cannot accumulate documents without bound
+/// and a late document for an old epoch does not stay cached.
 fn cache_pki_doc(
     cache: &mut BTreeMap<u64, BTreeMap<Value, Value>>,
     epoch: u64,
@@ -174,9 +175,33 @@ fn cache_pki_doc(
 ) {
     cache.insert(epoch, doc);
     if cache.len() as u64 > MAX_CACHED_EPOCHS {
-        let oldest = epoch.saturating_sub(MAX_CACHED_EPOCHS);
+        let newest = cache.keys().next_back().copied().unwrap_or(epoch);
+        let oldest = newest.saturating_sub(MAX_CACHED_EPOCHS);
         cache.retain(|&e, _| e >= oldest);
     }
+}
+
+/// Caches a document by its epoch and makes it the current document,
+/// unless the current document is from a newer epoch: a document for an
+/// older epoch that arrives late must not replace a newer current one.
+fn store_pki_doc(
+    current: &mut Option<BTreeMap<Value, Value>>,
+    cache: &mut BTreeMap<u64, BTreeMap<Value, Value>>,
+    doc: BTreeMap<Value, Value>,
+) {
+    let epoch = doc_epoch(&doc);
+    if let Some(epoch) = epoch {
+        cache_pki_doc(cache, epoch, doc.clone());
+        debug!("Cached PKI document for epoch {}.", epoch);
+    }
+    if let (Some(new), Some(cur)) = (epoch, current.as_ref().and_then(doc_epoch))
+        && new < cur
+    {
+        debug!("Kept current PKI document for epoch {} over older epoch {}.", cur, new);
+        return;
+    }
+    *current = Some(doc);
+    debug!("PKI document updated.");
 }
 
 /// This is our ThinClient type which encapsulates our thin client
@@ -391,14 +416,9 @@ impl ThinClient {
     }
 
     async fn update_pki_document(&self, new_pki_doc: BTreeMap<Value, Value>) {
-        if let Some(epoch) = doc_epoch(&new_pki_doc) {
-            let mut cache = self.pki_doc_cache.write().await;
-            cache_pki_doc(&mut cache, epoch, new_pki_doc.clone());
-            debug!("Cached PKI document for epoch {}.", epoch);
-        }
+        let mut cache = self.pki_doc_cache.write().await;
         let mut pki_doc_lock = self.pki_doc.write().await;
-        *pki_doc_lock = Some(new_pki_doc);
-        debug!("PKI document updated.");
+        store_pki_doc(&mut pki_doc_lock, &mut cache, new_pki_doc);
     }
 
     /// Returns the PKI document for a specific epoch.
@@ -1256,5 +1276,43 @@ mod tests {
         }
         assert_eq!(cache.len(), 3);
         assert!(cache.contains_key(&0));
+    }
+
+    fn epoch_doc(epoch: u64) -> BTreeMap<Value, Value> {
+        let mut doc = BTreeMap::new();
+        doc.insert(Value::Text("Epoch".to_string()), Value::Integer(epoch as i128));
+        doc
+    }
+
+    /// A document for an older epoch arriving after a newer one is cached
+    /// but does not replace the newer current document.
+    #[test]
+    fn test_store_pki_doc_keeps_newer_current_doc() {
+        let mut current = None;
+        let mut cache = BTreeMap::new();
+        store_pki_doc(&mut current, &mut cache, epoch_doc(10));
+        store_pki_doc(&mut current, &mut cache, epoch_doc(9));
+        assert_eq!(current.as_ref().and_then(doc_epoch), Some(10));
+        assert!(cache.contains_key(&10));
+        assert!(cache.contains_key(&9));
+
+        store_pki_doc(&mut current, &mut cache, epoch_doc(11));
+        assert_eq!(current.as_ref().and_then(doc_epoch), Some(11));
+    }
+
+    /// An out-of-order insert of an old epoch is evicted relative to the
+    /// newest cached epoch, so the newest epochs are the ones kept.
+    #[test]
+    fn test_cache_pki_doc_out_of_order_insert_keeps_newest() {
+        let mut cache = BTreeMap::new();
+        let newest = 19u64;
+        for epoch in 10..=newest {
+            cache_pki_doc(&mut cache, epoch, epoch_doc(epoch));
+        }
+        cache_pki_doc(&mut cache, 3, epoch_doc(3));
+        assert!(!cache.contains_key(&3));
+        let kept: Vec<u64> = cache.keys().copied().collect();
+        let expected: Vec<u64> = (newest - MAX_CACHED_EPOCHS..=newest).collect();
+        assert_eq!(kept, expected);
     }
 }
