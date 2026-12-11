@@ -1056,20 +1056,15 @@ impl ThinClient {
     }
 
     pub(crate) async fn send_cbor_request(&self, request: BTreeMap<Value, Value>) -> Result<(), ThinClientError> {
-        let encoded_request = serde_cbor::to_vec(&serde_cbor::Value::Map(request))?;
-        let length_prefix = (encoded_request.len() as u32).to_be_bytes();
+        let frame = encode_frame(request)?;
 
         let mut write_half = self.write_half.lock().await;
 
+        // A single write_all per frame, so the prefix and body are never
+        // split across two separately cancellable awaits.
         match &mut *write_half {
-                WriteHalf::Tcp(wh) => {
-            wh.write_all(&length_prefix).await?;
-            wh.write_all(&encoded_request).await?;
-                }
-                WriteHalf::Unix(wh) => {
-            wh.write_all(&length_prefix).await?;
-            wh.write_all(&encoded_request).await?;
-                }
+            WriteHalf::Tcp(wh) => wh.write_all(&frame).await?,
+            WriteHalf::Unix(wh) => wh.write_all(&frame).await?,
         }
 
         debug!("✅ Request sent successfully.");
@@ -1226,11 +1221,59 @@ impl ThinClient {
 
 }
 
+/// Encode a request as one wire frame: a 4-byte big-endian length prefix
+/// followed by the CBOR body.
+fn encode_frame(request: BTreeMap<Value, Value>) -> Result<Vec<u8>, ThinClientError> {
+    let body = serde_cbor::to_vec(&Value::Map(request))?;
+    let mut frame = Vec::with_capacity(4 + body.len());
+    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&body);
+    Ok(frame)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_cbor::Value;
     use std::collections::BTreeMap;
+
+    fn frame_test_request(n: i128) -> BTreeMap<Value, Value> {
+        let mut req = BTreeMap::new();
+        req.insert(Value::Text("n".to_string()), Value::Integer(n));
+        req
+    }
+
+    /// A frame is exactly prefix || body, and two frames written back to back
+    /// through a stream decode as two well-formed frames.
+    #[tokio::test]
+    async fn test_frames_are_written_whole() {
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        for n in [1, 2] {
+            client.write_all(&encode_frame(frame_test_request(n)).unwrap()).await.unwrap();
+        }
+        drop(client);
+
+        for n in [1, 2] {
+            let mut prefix = [0u8; 4];
+            server.read_exact(&mut prefix).await.unwrap();
+            let mut body = vec![0u8; u32::from_be_bytes(prefix) as usize];
+            server.read_exact(&mut body).await.unwrap();
+            assert_eq!(body, serde_cbor::to_vec(&Value::Map(frame_test_request(n))).unwrap());
+        }
+        let mut rest = Vec::new();
+        server.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty());
+    }
+
+    /// encode_frame yields one buffer holding the length prefix then the body,
+    /// so send_cbor_request can send it with a single write_all.
+    #[test]
+    fn test_encode_frame_is_prefix_then_body() {
+        let body = serde_cbor::to_vec(&Value::Map(frame_test_request(7))).unwrap();
+        let frame = encode_frame(frame_test_request(7)).unwrap();
+        assert_eq!(&frame[..4], &(body.len() as u32).to_be_bytes());
+        assert_eq!(&frame[4..], &body[..]);
+    }
 
     /// doc_epoch reads the PascalCase `Epoch` field the daemon serialises.
     #[test]
