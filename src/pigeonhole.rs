@@ -1541,7 +1541,7 @@ impl ThinClient {
         }
 
         let mut cur = start.to_vec();
-        let mut envelopes: Vec<TombstoneEnvelope> = Vec::with_capacity(max_count as usize);
+        let mut envelopes: Vec<TombstoneEnvelope> = Vec::with_capacity(tombstone_initial_capacity(max_count));
 
         while (envelopes.len() as u32) < max_count {
             match self.encrypt_write(&[], write_cap, &cur).await {
@@ -2098,5 +2098,21 @@ mod sack_request_tests {
         for expected in ["query_id", "voucher"] {
             assert!(keys.iter().any(|k| k == expected), "missing field {expected}, got {keys:?}");
         }
+    }
+}
+/// Initial capacity for `tombstone_range`, capped so a large caller-supplied
+/// `max_count` cannot force a huge allocation before any envelope exists.
+fn tombstone_initial_capacity(max_count: u32) -> usize {
+    max_count.min(64) as usize
+}
+
+#[cfg(test)]
+mod tombstone_capacity_tests {
+    use super::tombstone_initial_capacity;
+
+    #[test]
+    fn large_max_count_gets_small_initial_capacity() {
+        assert_eq!(tombstone_initial_capacity(u32::MAX), 64);
+        assert_eq!(tombstone_initial_capacity(3), 3);
     }
 }
