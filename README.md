@@ -77,6 +77,12 @@ tests are skipped without one), `make test-lean` the Lean tests, and
 live namenlos mixnet (needs Go). Pull requests are welcome; maintainers
 see [RELEASING.md](RELEASING.md).
 
+Each release tag message carries a BLAKE3 commit ID from
+[git-bolt](https://github.com/servil-software-factory/git-bolt), which
+commits to the release's full tree and history without relying on SHA-1.
+To verify a release, run `git bolt check <tag> --expect <id>`.
+Contributors need not install anything.
+
 ## License
 
 AGPL-3.0-only; see [LICENSE](LICENSE).

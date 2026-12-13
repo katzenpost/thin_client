@@ -87,9 +87,15 @@ repository, so pushing the tag is the release.
 
 7. Tag the merge commit on `main` and push the tags:
 
+   Compute the [git-bolt](https://github.com/servil-software-factory/git-bolt)
+   commit ID of the merge commit and put it in the signed message of
+   the `X.Y.Z` tag, so anyone can check it with
+   `git bolt check X.Y.Z --expect <id>`:
+
    ```bash
    git checkout main && git pull
-   git tag X.Y.Z
+   git bolt id HEAD             # prints the 64-hex BLAKE3 ID
+   git tag -s X.Y.Z -m "X.Y.Z" -m "git-bolt: <id>"
    git tag py/vX.Y.Z
    git tag rust/vX.Y.Z
    git tag lean/vL.M.N          # only if the Lean version was bumped
