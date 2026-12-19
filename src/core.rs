@@ -165,8 +165,9 @@ fn doc_epoch(doc: &BTreeMap<Value, Value>) -> Option<u64> {
 }
 
 /// Inserts a document into the epoch-keyed cache, then evicts every entry
-/// older than the last `MAX_CACHED_EPOCHS` epochs so that a long-running
-/// client cannot accumulate documents without bound.
+/// more than `MAX_CACHED_EPOCHS` epochs older than the newest cached one,
+/// so that a long-running client cannot accumulate documents without bound
+/// and a late document for an old epoch does not stay cached.
 fn cache_pki_doc(
     cache: &mut BTreeMap<u64, BTreeMap<Value, Value>>,
     epoch: u64,
@@ -174,9 +175,33 @@ fn cache_pki_doc(
 ) {
     cache.insert(epoch, doc);
     if cache.len() as u64 > MAX_CACHED_EPOCHS {
-        let oldest = epoch.saturating_sub(MAX_CACHED_EPOCHS);
+        let newest = cache.keys().next_back().copied().unwrap_or(epoch);
+        let oldest = newest.saturating_sub(MAX_CACHED_EPOCHS);
         cache.retain(|&e, _| e >= oldest);
     }
+}
+
+/// Caches a document by its epoch and makes it the current document,
+/// unless the current document is from a newer epoch: a document for an
+/// older epoch that arrives late must not replace a newer current one.
+fn store_pki_doc(
+    current: &mut Option<BTreeMap<Value, Value>>,
+    cache: &mut BTreeMap<u64, BTreeMap<Value, Value>>,
+    doc: BTreeMap<Value, Value>,
+) {
+    let epoch = doc_epoch(&doc);
+    if let Some(epoch) = epoch {
+        cache_pki_doc(cache, epoch, doc.clone());
+        debug!("Cached PKI document for epoch {}.", epoch);
+    }
+    if let (Some(new), Some(cur)) = (epoch, current.as_ref().and_then(doc_epoch))
+        && new < cur
+    {
+        debug!("Kept current PKI document for epoch {} over older epoch {}.", cur, new);
+        return;
+    }
+    *current = Some(doc);
+    debug!("PKI document updated.");
 }
 
 /// This is our ThinClient type which encapsulates our thin client
@@ -391,14 +416,9 @@ impl ThinClient {
     }
 
     async fn update_pki_document(&self, new_pki_doc: BTreeMap<Value, Value>) {
-        if let Some(epoch) = doc_epoch(&new_pki_doc) {
-            let mut cache = self.pki_doc_cache.write().await;
-            cache_pki_doc(&mut cache, epoch, new_pki_doc.clone());
-            debug!("Cached PKI document for epoch {}.", epoch);
-        }
+        let mut cache = self.pki_doc_cache.write().await;
         let mut pki_doc_lock = self.pki_doc.write().await;
-        *pki_doc_lock = Some(new_pki_doc);
-        debug!("PKI document updated.");
+        store_pki_doc(&mut pki_doc_lock, &mut cache, new_pki_doc);
     }
 
     /// Returns the PKI document for a specific epoch.
@@ -1036,20 +1056,15 @@ impl ThinClient {
     }
 
     pub(crate) async fn send_cbor_request(&self, request: BTreeMap<Value, Value>) -> Result<(), ThinClientError> {
-        let encoded_request = serde_cbor::to_vec(&serde_cbor::Value::Map(request))?;
-        let length_prefix = (encoded_request.len() as u32).to_be_bytes();
+        let frame = encode_frame(request)?;
 
         let mut write_half = self.write_half.lock().await;
 
+        // A single write_all per frame, so the prefix and body are never
+        // split across two separately cancellable awaits.
         match &mut *write_half {
-                WriteHalf::Tcp(wh) => {
-            wh.write_all(&length_prefix).await?;
-            wh.write_all(&encoded_request).await?;
-                }
-                WriteHalf::Unix(wh) => {
-            wh.write_all(&length_prefix).await?;
-            wh.write_all(&encoded_request).await?;
-                }
+            WriteHalf::Tcp(wh) => wh.write_all(&frame).await?,
+            WriteHalf::Unix(wh) => wh.write_all(&frame).await?,
         }
 
         debug!("✅ Request sent successfully.");
@@ -1206,11 +1221,59 @@ impl ThinClient {
 
 }
 
+/// Encode a request as one wire frame: a 4-byte big-endian length prefix
+/// followed by the CBOR body.
+fn encode_frame(request: BTreeMap<Value, Value>) -> Result<Vec<u8>, ThinClientError> {
+    let body = serde_cbor::to_vec(&Value::Map(request))?;
+    let mut frame = Vec::with_capacity(4 + body.len());
+    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&body);
+    Ok(frame)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_cbor::Value;
     use std::collections::BTreeMap;
+
+    fn frame_test_request(n: i128) -> BTreeMap<Value, Value> {
+        let mut req = BTreeMap::new();
+        req.insert(Value::Text("n".to_string()), Value::Integer(n));
+        req
+    }
+
+    /// A frame is exactly prefix || body, and two frames written back to back
+    /// through a stream decode as two well-formed frames.
+    #[tokio::test]
+    async fn test_frames_are_written_whole() {
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        for n in [1, 2] {
+            client.write_all(&encode_frame(frame_test_request(n)).unwrap()).await.unwrap();
+        }
+        drop(client);
+
+        for n in [1, 2] {
+            let mut prefix = [0u8; 4];
+            server.read_exact(&mut prefix).await.unwrap();
+            let mut body = vec![0u8; u32::from_be_bytes(prefix) as usize];
+            server.read_exact(&mut body).await.unwrap();
+            assert_eq!(body, serde_cbor::to_vec(&Value::Map(frame_test_request(n))).unwrap());
+        }
+        let mut rest = Vec::new();
+        server.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty());
+    }
+
+    /// encode_frame yields one buffer holding the length prefix then the body,
+    /// so send_cbor_request can send it with a single write_all.
+    #[test]
+    fn test_encode_frame_is_prefix_then_body() {
+        let body = serde_cbor::to_vec(&Value::Map(frame_test_request(7))).unwrap();
+        let frame = encode_frame(frame_test_request(7)).unwrap();
+        assert_eq!(&frame[..4], &(body.len() as u32).to_be_bytes());
+        assert_eq!(&frame[4..], &body[..]);
+    }
 
     /// doc_epoch reads the PascalCase `Epoch` field the daemon serialises.
     #[test]
@@ -1256,5 +1319,43 @@ mod tests {
         }
         assert_eq!(cache.len(), 3);
         assert!(cache.contains_key(&0));
+    }
+
+    fn epoch_doc(epoch: u64) -> BTreeMap<Value, Value> {
+        let mut doc = BTreeMap::new();
+        doc.insert(Value::Text("Epoch".to_string()), Value::Integer(epoch as i128));
+        doc
+    }
+
+    /// A document for an older epoch arriving after a newer one is cached
+    /// but does not replace the newer current document.
+    #[test]
+    fn test_store_pki_doc_keeps_newer_current_doc() {
+        let mut current = None;
+        let mut cache = BTreeMap::new();
+        store_pki_doc(&mut current, &mut cache, epoch_doc(10));
+        store_pki_doc(&mut current, &mut cache, epoch_doc(9));
+        assert_eq!(current.as_ref().and_then(doc_epoch), Some(10));
+        assert!(cache.contains_key(&10));
+        assert!(cache.contains_key(&9));
+
+        store_pki_doc(&mut current, &mut cache, epoch_doc(11));
+        assert_eq!(current.as_ref().and_then(doc_epoch), Some(11));
+    }
+
+    /// An out-of-order insert of an old epoch is evicted relative to the
+    /// newest cached epoch, so the newest epochs are the ones kept.
+    #[test]
+    fn test_cache_pki_doc_out_of_order_insert_keeps_newest() {
+        let mut cache = BTreeMap::new();
+        let newest = 19u64;
+        for epoch in 10..=newest {
+            cache_pki_doc(&mut cache, epoch, epoch_doc(epoch));
+        }
+        cache_pki_doc(&mut cache, 3, epoch_doc(3));
+        assert!(!cache.contains_key(&3));
+        let kept: Vec<u64> = cache.keys().copied().collect();
+        let expected: Vec<u64> = (newest - MAX_CACHED_EPOCHS..=newest).collect();
+        assert_eq!(kept, expected);
     }
 }

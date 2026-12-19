@@ -545,7 +545,7 @@ struct VoucherDeriveStreamReply {
 }
 
 /// Result from new_keypair containing the generated capabilities.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct KeypairResult {
     pub write_cap: Vec<u8>,
     pub read_cap: Vec<u8>,
@@ -589,7 +589,7 @@ pub struct CreateEnvelopesResult {
 /// Result from voucher_mint. Persist `voucher_secret_key` to open the
 /// inductor's reply later; hand `voucher` to the inductor out of band and
 /// publish `voucher_payload` to VoucherStream box 0.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct VoucherMintResult {
     pub voucher: Vec<u8>,
     pub voucher_payload: Vec<u8>,
@@ -602,7 +602,7 @@ pub struct VoucherMintResult {
 /// Result from voucher_induct. `mutated_message_read_cap` is the joiner's
 /// salt-mutated read cap: the live read cap the inductor hands the group.
 /// Write `sealed_reply` to VoucherStream box 1.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct VoucherInductResult {
     pub display_name: String,
     pub mutated_message_read_cap: Vec<u8>,
@@ -615,7 +615,7 @@ pub struct VoucherInductResult {
 /// Result from voucher_open. `mutated_message_write_cap` is the joiner's
 /// salt-mutated write cap: the live write cap for real messages, which lands
 /// on the same box sequence as the read cap the inductor handed the group.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct VoucherOpenResult {
     pub who_reply: Vec<u8>,
     pub salt: Vec<u8>,
@@ -623,11 +623,32 @@ pub struct VoucherOpenResult {
 }
 
 /// Result from voucher_derive_stream: the rendezvous stream caps.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct VoucherStreamResult {
     pub voucher_write_cap: Vec<u8>,
     pub voucher_read_cap: Vec<u8>,
 }
+
+/// Debug for result types that carry capabilities or secret keys: byte
+/// fields print as their length, so logging a result with `{:?}` leaks nothing.
+macro_rules! redacted_debug {
+    ($ty:ident { $($field:ident),* } $(, shown: $($plain:ident),*)?) => {
+        impl std::fmt::Debug for $ty {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!($ty))
+                    $($(.field(stringify!($plain), &self.$plain))*)?
+                    $(.field(stringify!($field), &format_args!("[{} bytes]", self.$field.len())))*
+                    .finish()
+            }
+        }
+    };
+}
+
+redacted_debug!(KeypairResult { write_cap, read_cap, first_message_index });
+redacted_debug!(VoucherMintResult { voucher, voucher_payload, voucher_write_cap, voucher_read_cap, voucher_secret_key, voucher_public_key });
+redacted_debug!(VoucherInductResult { mutated_message_read_cap, sealed_reply, voucher_write_cap, voucher_read_cap, salt }, shown: display_name);
+redacted_debug!(VoucherOpenResult { who_reply, salt, mutated_message_write_cap });
+redacted_debug!(VoucherStreamResult { voucher_write_cap, voucher_read_cap });
 
 // ========================================================================
 // NEW Pigeonhole API Methods
@@ -1520,7 +1541,7 @@ impl ThinClient {
         }
 
         let mut cur = start.to_vec();
-        let mut envelopes: Vec<TombstoneEnvelope> = Vec::with_capacity(max_count as usize);
+        let mut envelopes: Vec<TombstoneEnvelope> = Vec::with_capacity(tombstone_initial_capacity(max_count));
 
         while (envelopes.len() as u32) < max_count {
             match self.encrypt_write(&[], write_cap, &cur).await {
@@ -1907,6 +1928,27 @@ impl ThinClient {
 }
 
 #[cfg(test)]
+mod redacted_debug_tests {
+    use super::*;
+
+    #[test]
+    fn keypair_result_debug_hides_caps() {
+        let write_cap = vec![0xAB; 8];
+        let read_cap = vec![0xCD; 8];
+        let r = KeypairResult { write_cap: write_cap.clone(), read_cap: read_cap.clone(), first_message_index: vec![7; 4] };
+        for out in [format!("{r:?}"), format!("{r:#?}")] {
+            assert!(out.contains("KeypairResult"), "{out}");
+            assert!(out.contains("write_cap") && out.contains("[8 bytes]"), "{out}");
+            for cap in [&write_cap, &read_cap] {
+                for leak in [format!("{cap:?}"), format!("{cap:#?}"), format!("{:?}", cap[0])] {
+                    assert!(!out.contains(&leak), "{leak} leaked in {out}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod sack_request_tests {
     use super::*;
 
@@ -2056,5 +2098,21 @@ mod sack_request_tests {
         for expected in ["query_id", "voucher"] {
             assert!(keys.iter().any(|k| k == expected), "missing field {expected}, got {keys:?}");
         }
+    }
+}
+/// Initial capacity for `tombstone_range`, capped so a large caller-supplied
+/// `max_count` cannot force a huge allocation before any envelope exists.
+fn tombstone_initial_capacity(max_count: u32) -> usize {
+    max_count.min(64) as usize
+}
+
+#[cfg(test)]
+mod tombstone_capacity_tests {
+    use super::tombstone_initial_capacity;
+
+    #[test]
+    fn large_max_count_gets_small_initial_capacity() {
+        assert_eq!(tombstone_initial_capacity(u32::MAX), 64);
+        assert_eq!(tombstone_initial_capacity(3), 3);
     }
 }
