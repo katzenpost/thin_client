@@ -165,8 +165,9 @@ fn doc_epoch(doc: &BTreeMap<Value, Value>) -> Option<u64> {
 }
 
 /// Inserts a document into the epoch-keyed cache, then evicts every entry
-/// older than the last `MAX_CACHED_EPOCHS` epochs so that a long-running
-/// client cannot accumulate documents without bound.
+/// older than `MAX_CACHED_EPOCHS` behind the highest cached epoch so that a
+/// long-running client cannot accumulate documents without bound even if
+/// stale epochs arrive out of order.
 fn cache_pki_doc(
     cache: &mut BTreeMap<u64, BTreeMap<Value, Value>>,
     epoch: u64,
@@ -174,8 +175,47 @@ fn cache_pki_doc(
 ) {
     cache.insert(epoch, doc);
     if cache.len() as u64 > MAX_CACHED_EPOCHS {
-        let oldest = epoch.saturating_sub(MAX_CACHED_EPOCHS);
+        let newest = *cache.keys().next_back().unwrap_or(&epoch);
+        let oldest = newest.saturating_sub(MAX_CACHED_EPOCHS);
         cache.retain(|&e, _| e >= oldest);
+    }
+}
+
+/// Applies an arriving PKI document to the current slot and epoch cache.
+///
+/// The document is inserted into the epoch cache (if it carries an `Epoch`),
+/// where eviction is anchored to the highest cached epoch. The current
+/// document is only replaced if the arriving document is at least as new as
+/// the current one (or no current epoch is known), preventing an older or
+/// epoch-less event from rolling back the active consensus document.
+fn apply_pki_update(
+    current: &mut Option<BTreeMap<Value, Value>>,
+    cache: &mut BTreeMap<u64, BTreeMap<Value, Value>>,
+    new_pki_doc: BTreeMap<Value, Value>,
+) -> bool {
+    let new_epoch = doc_epoch(&new_pki_doc);
+    if let Some(epoch) = new_epoch {
+        cache_pki_doc(cache, epoch, new_pki_doc.clone());
+        debug!("Cached PKI document for epoch {}.", epoch);
+    }
+
+    let cur_epoch = current.as_ref().and_then(doc_epoch);
+    let should_replace = match (cur_epoch, new_epoch) {
+        (Some(cur), Some(new)) => new >= cur,
+        (Some(_), None) => false,
+        (None, _) => true,
+    };
+
+    if should_replace {
+        *current = Some(new_pki_doc);
+        debug!("PKI document updated.");
+        true
+    } else {
+        debug!(
+            "Ignoring stale PKI document (arriving epoch {:?} < current epoch {:?}).",
+            new_epoch, cur_epoch
+        );
+        false
     }
 }
 
@@ -391,14 +431,9 @@ impl ThinClient {
     }
 
     async fn update_pki_document(&self, new_pki_doc: BTreeMap<Value, Value>) {
-        if let Some(epoch) = doc_epoch(&new_pki_doc) {
-            let mut cache = self.pki_doc_cache.write().await;
-            cache_pki_doc(&mut cache, epoch, new_pki_doc.clone());
-            debug!("Cached PKI document for epoch {}.", epoch);
-        }
+        let mut cache = self.pki_doc_cache.write().await;
         let mut pki_doc_lock = self.pki_doc.write().await;
-        *pki_doc_lock = Some(new_pki_doc);
-        debug!("PKI document updated.");
+        apply_pki_update(&mut pki_doc_lock, &mut cache, new_pki_doc);
     }
 
     /// Returns the PKI document for a specific epoch.
@@ -1256,5 +1291,69 @@ mod tests {
         }
         assert_eq!(cache.len(), 3);
         assert!(cache.contains_key(&0));
+    }
+
+    /// Eviction must anchor to the highest cached epoch, not the arriving
+    /// epoch, so an out-of-order stale document cannot bypass eviction or
+    /// let the cache exceed its window.
+    #[test]
+    fn test_cache_pki_doc_out_of_order_anchors_to_highest_epoch() {
+        let mut cache: BTreeMap<u64, BTreeMap<Value, Value>> = BTreeMap::new();
+        for epoch in 95..=100u64 {
+            let mut doc = BTreeMap::new();
+            doc.insert(Value::Text("Epoch".to_string()), Value::Integer(epoch as i128));
+            cache_pki_doc(&mut cache, epoch, doc);
+        }
+
+        // A very old epoch arriving late must be evicted immediately against
+        // newest=100 rather than computing oldest from 50.
+        let mut stale = BTreeMap::new();
+        stale.insert(Value::Text("Epoch".to_string()), Value::Integer(50));
+        cache_pki_doc(&mut cache, 50, stale);
+
+        assert!(cache.len() as u64 <= MAX_CACHED_EPOCHS + 1);
+        assert!(!cache.contains_key(&50));
+        assert!(cache.contains_key(&100));
+        assert!(cache.contains_key(&(100 - MAX_CACHED_EPOCHS)));
+    }
+
+    /// An older PKI document must not replace the current document, while
+    /// still being cached if it falls within the recent epoch window.
+    #[test]
+    fn test_apply_pki_update_rejects_older_current_doc() {
+        let mut current = None;
+        let mut cache = BTreeMap::new();
+
+        let make_doc = |epoch: u64, tag: &str| {
+            let mut doc = BTreeMap::new();
+            doc.insert(Value::Text("Epoch".to_string()), Value::Integer(epoch as i128));
+            doc.insert(Value::Text("Tag".to_string()), Value::Text(tag.to_string()));
+            doc
+        };
+
+        assert!(apply_pki_update(&mut current, &mut cache, make_doc(100, "e100")));
+        assert_eq!(doc_epoch(current.as_ref().unwrap()), Some(100));
+
+        // Older epoch inside the cache window: cached, but does not roll back current.
+        assert!(!apply_pki_update(&mut current, &mut cache, make_doc(98, "e98")));
+        assert_eq!(doc_epoch(current.as_ref().unwrap()), Some(100));
+        assert!(cache.contains_key(&98));
+
+        // Same epoch refreshes current.
+        assert!(apply_pki_update(&mut current, &mut cache, make_doc(100, "e100-v2")));
+        assert_eq!(
+            current.as_ref().unwrap().get(&Value::Text("Tag".to_string())),
+            Some(&Value::Text("e100-v2".to_string()))
+        );
+
+        // Epoch-less document cannot replace a document with a known epoch.
+        let mut no_epoch = BTreeMap::new();
+        no_epoch.insert(Value::Text("Tag".to_string()), Value::Text("none".to_string()));
+        assert!(!apply_pki_update(&mut current, &mut cache, no_epoch));
+        assert_eq!(doc_epoch(current.as_ref().unwrap()), Some(100));
+
+        // Newer epoch advances current.
+        assert!(apply_pki_update(&mut current, &mut cache, make_doc(101, "e101")));
+        assert_eq!(doc_epoch(current.as_ref().unwrap()), Some(101));
     }
 }
