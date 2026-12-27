@@ -1014,20 +1014,20 @@ impl ThinClient {
     /// caller returns an error, and the operation is removed from
     /// in-flight tracking so it is not replayed after a reconnect.
     ///
+    /// The cancellation is sent whether or not the daemon is connected to
+    /// the mixnet: the daemon cancels locally, and it may hold the
+    /// operation while offline. `Ok(())` means the daemon acknowledged it.
+    ///
     /// # Arguments
     /// * `envelope_hash` - Hash of the courier envelope to cancel
     ///
     /// # Returns
-    /// * `Ok(())` on success
-    /// * `Err(ThinClientError)` on failure
+    /// * `Ok(())` once the daemon has acknowledged the cancellation
+    /// * `Err(ThinClientError)` on failure, including when the request
+    ///   could not be written to the daemon socket
     pub async fn cancel_resending_encrypted_message(&self, envelope_hash: &[u8; 32]) -> Result<(), ThinClientError> {
         // Remove from in-flight tracking so it won't be replayed on reconnect
         self.in_flight_resends.lock().await.remove(&envelope_hash.to_vec());
-
-        // If disconnected, just remove from tracking — daemon has no state to cancel
-        if !self.is_connected() {
-            return Ok(());
-        }
 
         let query_id = Self::new_query_id();
 
@@ -1215,20 +1215,20 @@ impl ThinClient {
     /// capability), and the operation is removed from in-flight tracking
     /// so it is not replayed after a reconnect.
     ///
+    /// The cancellation is sent whether or not the daemon is connected to
+    /// the mixnet: the daemon cancels locally, and it may hold the
+    /// operation while offline. `Ok(())` means the daemon acknowledged it.
+    ///
     /// # Arguments
     /// * `write_cap_hash` - Hash of the WriteCap used in start_resending_copy_command
     ///
     /// # Returns
-    /// * `Ok(())` on success
-    /// * `Err(ThinClientError)` on failure
+    /// * `Ok(())` once the daemon has acknowledged the cancellation
+    /// * `Err(ThinClientError)` on failure, including when the request
+    ///   could not be written to the daemon socket
     pub async fn cancel_resending_copy_command(&self, write_cap_hash: &[u8; 32]) -> Result<(), ThinClientError> {
         // Remove from in-flight tracking so it won't be replayed on reconnect
         self.in_flight_resends.lock().await.remove(&write_cap_hash.to_vec());
-
-        // If disconnected, just remove from tracking — daemon has no state to cancel
-        if !self.is_connected() {
-            return Ok(());
-        }
 
         let query_id = Self::new_query_id();
 
