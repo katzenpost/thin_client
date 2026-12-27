@@ -605,3 +605,40 @@ async fn stop_is_bounded_and_ends_every_waiter() {
     assert!(matches!(outcome, Err(ThinClientError::Shutdown)), "{:?}", outcome);
     drop(conn);
 }
+
+/// Finding 3: dropping a waiting call detaches it. Its registration is
+/// removed, repeated abandoned calls leave nothing behind, the daemon is
+/// not sent a cancellation, and a restarted daemon is not handed the
+/// abandoned operations.
+#[tokio::test]
+async fn dropped_call_detaches_and_is_not_replayed() {
+    let daemon = MockDaemon::new();
+    let (client, mut conn) = connect(&daemon, true).await;
+
+    for i in 0..20u8 {
+        let c = client.clone();
+        let call = tokio::spawn(async move {
+            c.start_resending_encrypted_message(None, Some(&WRITE_CAP), Some(&[9u8; 8]), None, &[1u8; 16], &[2u8; 64], &[i; 32])
+                .await
+        });
+        conn.expect_request("start_resending_encrypted_message").await;
+        call.abort();
+        let _ = call.await;
+
+        let c = client.clone();
+        let call = tokio::spawn(async move { c.next_message_box_index(&[i; 8]).await });
+        conn.expect_request("next_message_box_index").await;
+        call.abort();
+        let _ = call.await;
+    }
+    assert_eq!(client.pending_count(), 0);
+
+    // Nothing was sent on behalf of the abandoned calls.
+    probe(&client, &mut conn).await;
+
+    drop(conn);
+    let mut conn = daemon.accept().await;
+    conn.handshake(true, TOKEN_B, false).await;
+    probe(&client, &mut conn).await;
+    client.stop().await;
+}

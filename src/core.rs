@@ -159,6 +159,21 @@ impl WriteHalf {
     }
 }
 
+/// Removes a pending request when the call waiting for it is dropped. After
+/// a reply the request is already gone and this does nothing.
+struct DetachOnDrop<'a> {
+    pending: &'a std::sync::Mutex<HashMap<Vec<u8>, PendingRequest>>,
+    query_id: &'a [u8],
+}
+
+impl Drop for DetachOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.remove(self.query_id);
+        }
+    }
+}
+
 /// A frame for a connection's writer task, and where to report the
 /// outcome of writing it.
 struct WriteJob {
@@ -309,6 +324,26 @@ fn apply_pki_update(
 
 /// This is our ThinClient type which encapsulates our thin client
 /// connection management and message processing.
+///
+/// # Waiting calls, reconnects and cancellation
+///
+/// A call that waits for a reply (the Pigeonhole and PKI queries, and the
+/// StartResending* operations) registers its request before sending it and
+/// keeps the encoded request until the reply arrives:
+///
+/// * If the connection to the daemon fails, the client reconnects and sends
+///   every waiting request again, byte for byte. The first reply for a
+///   request completes the call and a duplicate is discarded.
+/// * A call made while there is no connection fails at once with a
+///   `NotConnected` I/O error, and nothing is sent.
+/// * Dropping the future of a waiting call (a timeout, a cancelled task)
+///   detaches it: the request is forgotten, is not sent again after a
+///   reconnect, and its reply is discarded. The daemon is not told, so an
+///   operation it already accepted carries on; use
+///   `cancel_resending_encrypted_message` or `cancel_resending_copy_command`
+///   to stop it. This matches the Go and Python clients.
+/// * `stop` and `disconnect` end every waiting call with
+///   `ThinClientError::Shutdown`.
 pub struct ThinClient {
     read_half: Mutex<ReadHalf>,
     // The writer of the current connection. None while there is no usable
@@ -1378,6 +1413,8 @@ impl ThinClient {
                 let _ = writer.jobs.send(WriteJob { frame, done: None });
             }
         }
+        // From here until it returns, dropping this future detaches the call.
+        let _detach = DetachOnDrop { pending: &self.pending, query_id: &query_id };
 
         debug!("send_and_wait: waiting for reply with query_id {:?}", &query_id[..std::cmp::min(8, query_id.len())]);
 
