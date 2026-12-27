@@ -159,6 +159,46 @@ impl WriteHalf {
     }
 }
 
+/// A frame for a connection's writer task, and where to report the
+/// outcome of writing it.
+struct WriteJob {
+    frame: Vec<u8>,
+    done: Option<oneshot::Sender<std::io::Result<()>>>,
+}
+
+/// The task that owns a connection's write half, and the queue feeding it.
+///
+/// Frames are written whole and in queue order by this task alone, so a
+/// caller whose future is dropped part-way through can never leave a
+/// partial frame on the socket for the next request to follow: its frame
+/// is either still queued or written to the end. The task ends when the
+/// queue is closed, when a write fails (the connection is then broken), or
+/// when it is aborted on disconnect or shutdown.
+struct ConnWriter {
+    jobs: mpsc::UnboundedSender<WriteJob>,
+    task: JoinHandle<()>,
+}
+
+impl ConnWriter {
+    fn spawn(mut write_half: WriteHalf) -> Self {
+        let (jobs, mut queue) = mpsc::unbounded_channel::<WriteJob>();
+        let task = tokio::spawn(async move {
+            while let Some(job) = queue.recv().await {
+                let result = write_half.write_all(&job.frame).await;
+                let failed = result.is_err();
+                if let Some(done) = job.done {
+                    let _ = done.send(result);
+                }
+                if failed {
+                    break;
+                }
+            }
+            let _ = write_half.shutdown().await;
+        });
+        Self { jobs, task }
+    }
+}
+
 /// The error for a request made while there is no connection to the
 /// daemon. The request was not sent.
 fn not_connected() -> ThinClientError {
@@ -267,9 +307,10 @@ fn apply_pki_update(
 /// connection management and message processing.
 pub struct ThinClient {
     read_half: Mutex<ReadHalf>,
-    // None while there is no usable connection: after a disconnect, and on
-    // a reconnect until the session handshake and replay are done.
-    write_half: Mutex<Option<WriteHalf>>,
+    // The writer of the current connection. None while there is no usable
+    // connection: after a disconnect, and on a reconnect until the session
+    // handshake is done. Never held across an await.
+    writer: std::sync::Mutex<Option<ConnWriter>>,
     config: Config,
     pki_doc: Arc<RwLock<Option<BTreeMap<Value, Value>>>>,
     // PKI documents cached by epoch, so a caller may retrieve a document
@@ -313,7 +354,7 @@ impl ThinClient {
         let (read_half, write_half) = config.dial.dial().await?;
         let client = Arc::new(Self {
             read_half: Mutex::new(read_half),
-            write_half: Mutex::new(Some(write_half)),
+            writer: std::sync::Mutex::new(Some(ConnWriter::spawn(write_half))),
             config,
             pki_doc: Arc::new(RwLock::new(None)),
             pki_doc_cache: Arc::new(RwLock::new(BTreeMap::new())),
@@ -367,9 +408,7 @@ impl ThinClient {
         close_req.insert(Value::Text("thin_close".to_string()), close_value);
         let _ = self.send_cbor_request(close_req).await;
 
-        if let Some(mut write_half) = self.write_half.lock().await.take() {
-            let _ = write_half.shutdown().await;
-        }
+        self.close_writer().await;
 
         if let Some(worker) = self.worker_task.lock().await.take() {
                 worker.abort();
@@ -385,9 +424,7 @@ impl ThinClient {
         debug!("Disconnecting ThinClient (preserving state)...");
         self.shutdown.store(true, Ordering::Relaxed);
 
-        if let Some(mut write_half) = self.write_half.lock().await.take() {
-            let _ = write_half.shutdown().await;
-        }
+        self.close_writer().await;
 
         if let Some(worker) = self.worker_task.lock().await.take() {
             worker.abort();
@@ -1018,10 +1055,11 @@ impl ThinClient {
     /// operations any more, so a cancelled operation can never be
     /// answered; it ends with `StartResendingCancelled` here.
     ///
-    /// The write lock is held throughout, so a caller's request is written
-    /// after the replayed ones, never before the session token.
-    async fn install_connection(&self, mut write_half: WriteHalf, resumed: bool) {
-        let mut slot = self.write_half.lock().await;
+    /// The replayed frames are queued on the new writer before it is
+    /// installed, so a caller's request is written after them, never before
+    /// the session token.
+    fn install_connection(&self, write_half: WriteHalf, resumed: bool) {
+        let mut slot = self.writer.lock().unwrap();
         let frames = {
             let mut pending = self.pending.lock().unwrap();
             if !resumed {
@@ -1043,15 +1081,29 @@ impl ThinClient {
                 .collect::<Vec<_>>()
         };
         debug!("Replaying {} pending request(s) after reconnect (resumed={})", frames.len(), resumed);
-        for frame in &frames {
-            if let Err(e) = write_half.write_all(frame).await {
-                // Dropping the write half closes it; the reader sees the
-                // connection end and reconnects again.
-                error!("Failed to replay a pending request: {}", e);
-                return;
-            }
+        let writer = ConnWriter::spawn(write_half);
+        for frame in frames {
+            let _ = writer.jobs.send(WriteJob { frame, done: None });
         }
-        *slot = Some(write_half);
+        *slot = Some(writer);
+    }
+
+    /// Takes the current connection's writer, if any, and stops it. Frames
+    /// still queued are dropped (a pending request among them is sent again
+    /// after a reconnect), and dropping the write half closes our side.
+    async fn close_writer(&self) {
+        let writer = self.writer.lock().unwrap().take();
+        if let Some(writer) = writer {
+            writer.task.abort();
+            let _ = writer.task.await;
+        }
+    }
+
+    /// Queues a frame on the current connection's writer.
+    fn queue_frame(&self, frame: Vec<u8>, done: Option<oneshot::Sender<std::io::Result<()>>>) -> Result<(), ThinClientError> {
+        let slot = self.writer.lock().unwrap();
+        let writer = slot.as_ref().ok_or_else(not_connected)?;
+        writer.jobs.send(WriteJob { frame, done }).map_err(|_| not_connected())
     }
 
     async fn worker_loop(&self) {
@@ -1089,7 +1141,7 @@ impl ThinClient {
 
             // Callers fail fast while there is no connection; requests
             // already pending stay pending and are sent again below.
-            *self.write_half.lock().await = None;
+            self.close_writer().await;
 
             let prev_token = self.daemon_instance_token.read().await.clone();
 
@@ -1106,7 +1158,7 @@ impl ThinClient {
 
             let new_instance = *self.daemon_instance_token.read().await != prev_token;
             debug!("Reconnected (new daemon instance={}, resumed={})", new_instance, resumed);
-            self.install_connection(write_half, resumed).await;
+            self.install_connection(write_half, resumed);
         }
 
         debug!("Worker loop exited.");
@@ -1166,18 +1218,18 @@ impl ThinClient {
         debug!("Event sink worker exited.");
     }
 
+    /// Writes a request that expects no reply and waits until it has been
+    /// written. If the future is dropped first, the frame is still written
+    /// whole by the connection's writer.
     pub(crate) async fn send_cbor_request(&self, request: BTreeMap<Value, Value>) -> Result<(), ThinClientError> {
         let frame = encode_frame(request)?;
-
-        let mut slot = self.write_half.lock().await;
-        let Some(write_half) = slot.as_mut() else {
-            return Err(not_connected());
-        };
-        if let Err(e) = write_half.write_all(&frame).await {
-            // The connection is broken: close our side so the reader sees
-            // it end, and fail fast until the reconnect.
-            *slot = None;
-            return Err(e.into());
+        let (done, written) = oneshot::channel();
+        self.queue_frame(frame, Some(done))?;
+        match written.await {
+            Ok(result) => result?,
+            // The writer stopped before reaching the frame: the connection
+            // was lost and the frame was not written.
+            Err(_) => return Err(not_connected()),
         }
 
         debug!("✅ Request sent successfully.");
@@ -1232,8 +1284,8 @@ impl ThinClient {
 
     /// Whether a connection is installed for callers to write to.
     #[cfg(test)]
-    pub(crate) async fn has_connection(&self) -> bool {
-        self.write_half.lock().await.is_some()
+    pub(crate) fn has_connection(&self) -> bool {
+        self.writer.lock().unwrap().is_some()
     }
 
     /// The number of requests waiting for a reply.
@@ -1258,11 +1310,11 @@ impl ThinClient {
         let (tx, rx) = oneshot::channel();
 
         // Register BEFORE sending the request (like Python), and register
-        // and write under the write lock: a reconnect sends pending requests
-        // again under the same lock, so it either sees this request or
-        // installs the connection this request is then written to.
+        // and queue under the writer lock: a reconnect queues pending
+        // requests again under the same lock, so it either sees this request
+        // or installs the writer this request is then queued on.
         {
-            let mut slot = self.write_half.lock().await;
+            let slot = self.writer.lock().unwrap();
             if slot.is_none() && !send_when_connected {
                 return Err(not_connected());
             }
@@ -1272,13 +1324,11 @@ impl ThinClient {
                 resend_key,
                 cancelled: false,
             });
-            if let Some(write_half) = slot.as_mut()
-                && let Err(e) = write_half.write_all(&frame).await {
-                    // The connection is broken. The request stays pending
-                    // and is sent again after the reconnect.
-                    debug!("send_and_wait: write failed, waiting for reconnect: {}", e);
-                    *slot = None;
-                }
+            // If the writer has stopped, the connection is broken; the
+            // request stays pending and is sent again after the reconnect.
+            if let Some(writer) = slot.as_ref() {
+                let _ = writer.jobs.send(WriteJob { frame, done: None });
+            }
         }
 
         debug!("send_and_wait: waiting for reply with query_id {:?}", &query_id[..std::cmp::min(8, query_id.len())]);

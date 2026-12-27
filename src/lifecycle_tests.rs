@@ -193,7 +193,7 @@ async fn connect(daemon: &MockDaemon, mixnet_connected: bool) -> (Arc<ThinClient
 /// fail without being sent.
 async fn wait_for_connection(client: &Arc<ThinClient>) {
     within(async {
-        while !client.has_connection().await {
+        while !client.has_connection() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -511,5 +511,56 @@ async fn cancelled_operation_ends_when_session_is_not_resumed() {
     conn.reply(&format!("{}_reply", op.cancel_kind()), &bytes_field(&cancel, "query_id"), 0).await;
     within(cancelled).await.unwrap().expect("cancel acknowledged");
     probe(&client, &mut conn).await;
+    client.stop().await;
+}
+
+impl MockConn {
+    /// Reads exactly `n` bytes.
+    async fn read_bytes(&mut self, n: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; n];
+        within(self.stream.read_exact(&mut buf)).await.expect("read");
+        buf
+    }
+}
+
+/// Finding 4: the daemon stops reading part-way through a frame, the
+/// sending call is dropped, and another request is made. The daemon then
+/// reads the whole first frame followed by the second, never the second
+/// request's bytes inside the first frame.
+#[tokio::test]
+async fn dropped_send_leaves_no_partial_frame() {
+    let daemon = MockDaemon::new();
+    let (client, mut conn) = connect(&daemon, true).await;
+
+    // Far larger than the socket buffers, so the write blocks while the
+    // daemon is not reading.
+    let big = vec![0x5a_u8; 4 * 1024 * 1024];
+    let c = client.clone();
+    let first = tokio::spawn(async move { c.send_message_without_reply(&big, vec![1; 32], vec![2; 16]).await });
+
+    // Read the length prefix and part of the body, then stop reading.
+    let prefix = conn.read_bytes(4).await;
+    let body_len = u32::from_be_bytes(prefix.try_into().unwrap()) as usize;
+    let head = conn.read_bytes(64 * 1024).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!first.is_finished(), "the write should be blocked part-way");
+    first.abort();
+    let _ = first.await;
+
+    let c = client.clone();
+    let second = tokio::spawn(async move { c.send_message_without_reply(b"second", vec![1; 32], vec![2; 16]).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Resume reading: the rest of the first frame, then the second frame.
+    let mut body = head;
+    body.extend(conn.read_bytes(body_len - body.len()).await);
+    let (kind, first_req) = decode_request(&body);
+    assert_eq!(kind, "send_message");
+    assert_eq!(bytes_field(&first_req, "payload").len(), 4 * 1024 * 1024);
+
+    let (kind, second_req) = conn.next_request().await;
+    assert_eq!(kind, "send_message");
+    assert_eq!(bytes_field(&second_req, "payload"), b"second".to_vec());
+    within(second).await.unwrap().unwrap();
     client.stop().await;
 }
