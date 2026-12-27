@@ -188,9 +188,22 @@ async fn connect(daemon: &MockDaemon, mixnet_connected: bool) -> (Arc<ThinClient
     (client, conn)
 }
 
+/// Waits until the client has a connection installed: on a reconnect that
+/// happens just after the session handshake, and requests made before it
+/// fail without being sent.
+async fn wait_for_connection(client: &Arc<ThinClient>) {
+    within(async {
+        while !client.has_connection().await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+}
+
 /// Sends a `next_message_box_index` request and answers it, proving the
 /// connection carries ordinary requests and nothing was sent before it.
 async fn probe(client: &Arc<ThinClient>, conn: &mut MockConn) {
+    wait_for_connection(client).await;
     let c = client.clone();
     let call = tokio::spawn(async move { c.next_message_box_index(&[7u8; 8]).await });
     let req = conn.expect_request("next_message_box_index").await;
@@ -309,4 +322,194 @@ async fn cancel_reaches_daemon_while_mixnet_offline() {
 
         client.stop().await;
     }
+}
+
+/// Connects a client built from `config` and completes the handshake.
+async fn connect_with(daemon: &MockDaemon, config: Config) -> (Arc<ThinClient>, MockConn) {
+    let client = ThinClient::new(config).await.expect("ThinClient::new");
+    let mut conn = daemon.accept().await;
+    conn.handshake(true, TOKEN_A, false).await;
+    (client, conn)
+}
+
+/// A config whose disconnect callback signals the returned `Notify`.
+fn config_notifying_disconnect(daemon: &MockDaemon) -> (Config, Arc<tokio::sync::Notify>) {
+    let disconnected = Arc::new(tokio::sync::Notify::new());
+    let mut config = daemon.config();
+    let n = disconnected.clone();
+    config.on_daemon_disconnected = Some(Arc::new(move |_, _| n.notify_one()));
+    (config, disconnected)
+}
+
+/// Decodes a request frame body to its kind and inner map.
+fn decode_request(body: &[u8]) -> (String, BTreeMap<Value, Value>) {
+    let outer: BTreeMap<Value, Value> = serde_cbor::from_slice(body).unwrap();
+    match outer.into_iter().next().unwrap() {
+        (Value::Text(kind), Value::Map(inner)) => (kind, inner),
+        other => panic!("unexpected request shape: {:?}", other),
+    }
+}
+
+/// Finding 2: a request lost when the connection failed is sent again,
+/// byte for byte, after the reconnect, whether the daemon is the same
+/// instance with the session resumed, the same instance with the session
+/// expired, or a restarted daemon; the waiter completes and nothing else is
+/// sent again.
+#[tokio::test]
+async fn lost_request_is_replayed_after_every_reconnect() {
+    let cases = [
+        ("same instance, session resumed", TOKEN_A, true),
+        ("same instance, session expired", TOKEN_A, false),
+        ("daemon restarted", TOKEN_B, false),
+    ];
+    for (case, token, resumed) in cases {
+        for op in [Resend::Encrypted, Resend::Copy] {
+            let daemon = MockDaemon::new();
+            let (client, mut conn) = connect(&daemon, true).await;
+
+            let started = op.start(&client);
+            let sent = conn.recv_body().await;
+            let (kind, start) = decode_request(&sent);
+            assert_eq!(kind, op.start_kind());
+
+            // The connection fails before the daemon processes the request.
+            drop(conn);
+            let mut conn = daemon.accept().await;
+            conn.handshake(true, token, resumed).await;
+
+            let replayed = conn.recv_body().await;
+            assert_eq!(replayed, sent, "{} {:?}: replay is byte-identical", case, op);
+            conn.reply(&format!("{}_reply", op.start_kind()), &bytes_field(&start, "query_id"), 0).await;
+            within(started).await.unwrap().unwrap_or_else(|e| panic!("{} {:?}: {:?}", case, op, e));
+
+            // Nothing else is replayed.
+            probe(&client, &mut conn).await;
+            assert_eq!(client.pending_count(), 0);
+            client.stop().await;
+        }
+    }
+}
+
+/// Finding 2: on a resumed session the daemon delivers the reply it queued
+/// while the client was away, and also answers the replayed request. The
+/// waiter completes once, with the first reply; the duplicate is dropped.
+#[tokio::test]
+async fn resumed_session_reply_wins_over_replay_duplicate() {
+    let daemon = MockDaemon::new();
+    let (client, mut conn) = connect(&daemon, true).await;
+
+    let c = client.clone();
+    let started = tokio::spawn(async move {
+        c.start_resending_encrypted_message(None, Some(&WRITE_CAP), Some(&[9u8; 8]), None, &[1u8; 16], &[2u8; 64], &ENVELOPE_HASH)
+            .await
+    });
+    let start = conn.expect_request("start_resending_encrypted_message").await;
+    let query_id = bytes_field(&start, "query_id");
+
+    drop(conn);
+    let mut conn = daemon.accept().await;
+    conn.handshake(true, TOKEN_A, true).await;
+
+    // The queued reply is flushed right after the session token reply.
+    let answer = |plaintext: u8| message("start_resending_encrypted_message_reply", vec![
+        ("query_id", Value::Bytes(query_id.clone())),
+        ("plaintext", Value::Bytes(vec![plaintext])),
+        ("error_code", Value::Integer(0)),
+    ]);
+    conn.send(answer(1)).await;
+    conn.expect_request("start_resending_encrypted_message").await;
+    conn.send(answer(2)).await;
+
+    let result = within(started).await.unwrap().unwrap();
+    assert_eq!(result.plaintext, vec![1]);
+    probe(&client, &mut conn).await;
+    assert_eq!(client.pending_count(), 0);
+    client.stop().await;
+}
+
+/// Finding 2: a local query whose reply was lost with the connection is
+/// sent again after the reconnect and completes.
+#[tokio::test]
+async fn pending_local_query_is_replayed_after_reconnect() {
+    let daemon = MockDaemon::new();
+    let (client, mut conn) = connect(&daemon, true).await;
+
+    let c = client.clone();
+    let call = tokio::spawn(async move { c.next_message_box_index(&[7u8; 8]).await });
+    let sent = conn.recv_body().await;
+
+    drop(conn);
+    let mut conn = daemon.accept().await;
+    conn.handshake(true, TOKEN_A, true).await;
+
+    assert_eq!(conn.recv_body().await, sent);
+    let (_, req) = decode_request(&sent);
+    conn.send(message("next_message_box_index_reply", vec![
+        ("query_id", Value::Bytes(bytes_field(&req, "query_id"))),
+        ("next_message_box_index", Value::Bytes(vec![8u8; 8])),
+        ("error_code", Value::Integer(0)),
+    ]))
+    .await;
+    assert_eq!(within(call).await.unwrap().unwrap(), vec![8u8; 8]);
+    client.stop().await;
+}
+
+/// Finding 2 (with finding 1): a cancellation made while the client has no
+/// connection is sent after the reconnect, the cancelled operation is not,
+/// and once the daemon acknowledges the cancellation the operation ends,
+/// here although the daemon's answer to it was lost.
+#[tokio::test]
+async fn cancel_without_connection_is_delivered_after_reconnect() {
+    for op in [Resend::Encrypted, Resend::Copy] {
+        let daemon = MockDaemon::new();
+        let (config, disconnected) = config_notifying_disconnect(&daemon);
+        let (client, mut conn) = connect_with(&daemon, config).await;
+
+        let started = op.start(&client);
+        conn.expect_request(op.start_kind()).await;
+        drop(conn);
+        within(disconnected.notified()).await;
+
+        let cancelled = op.cancel(&client);
+        let mut conn = daemon.accept().await;
+        conn.handshake(true, TOKEN_A, true).await;
+
+        let cancel = conn.expect_request(op.cancel_kind()).await;
+        conn.reply(&format!("{}_reply", op.cancel_kind()), &bytes_field(&cancel, "query_id"), 0).await;
+        within(cancelled).await.unwrap().expect("cancel acknowledged");
+        let outcome = within(started).await.unwrap();
+        assert!(matches!(outcome, Err(ThinClientError::StartResendingCancelled)), "{:?}: {:?}", op, outcome);
+
+        probe(&client, &mut conn).await;
+        client.stop().await;
+    }
+}
+
+/// Finding 2: when the session is not resumed no daemon holds the cancelled
+/// operation, so it ends as cancelled at the reconnect, without waiting for
+/// the daemon, and is not sent again.
+#[tokio::test]
+async fn cancelled_operation_ends_when_session_is_not_resumed() {
+    let op = Resend::Encrypted;
+    let daemon = MockDaemon::new();
+    let (config, disconnected) = config_notifying_disconnect(&daemon);
+    let (client, mut conn) = connect_with(&daemon, config).await;
+
+    let started = op.start(&client);
+    conn.expect_request(op.start_kind()).await;
+    drop(conn);
+    within(disconnected.notified()).await;
+
+    let cancelled = op.cancel(&client);
+    let mut conn = daemon.accept().await;
+    conn.handshake(true, TOKEN_B, false).await;
+
+    let outcome = within(started).await.unwrap();
+    assert!(matches!(outcome, Err(ThinClientError::StartResendingCancelled)), "{:?}", outcome);
+
+    let cancel = conn.expect_request(op.cancel_kind()).await;
+    conn.reply(&format!("{}_reply", op.cancel_kind()), &bytes_field(&cancel, "query_id"), 0).await;
+    within(cancelled).await.unwrap().expect("cancel acknowledged");
+    probe(&client, &mut conn).await;
+    client.stop().await;
 }

@@ -24,7 +24,26 @@ use crate::error::ThinClientError;
 use crate::{Config, ServiceDescriptor, Geometry, PigeonholeGeometry};
 use crate::helpers::find_services;
 
-type ResponseChannels = Arc<Mutex<HashMap<Vec<u8>, oneshot::Sender<BTreeMap<Value, Value>>>>>;
+/// What a waiting caller receives: the daemon's reply, or the error that
+/// ended the wait without one.
+type ReplyResult = Result<BTreeMap<Value, Value>, ThinClientError>;
+
+/// A request still waiting for its reply, keyed by query id.
+///
+/// The encoded frame is kept so that the request can be sent again, byte
+/// for byte, after a reconnect. It therefore holds whatever the request
+/// carries (capabilities, ciphertext, key material) until the reply
+/// arrives.
+struct PendingRequest {
+    reply: oneshot::Sender<ReplyResult>,
+    frame: Vec<u8>,
+    /// For a StartResending* operation, the key its cancellation names:
+    /// the envelope hash, or the hash of the copy command's write cap.
+    resend_key: Option<Vec<u8>>,
+    /// Set when the caller cancels the operation. A cancelled operation is
+    /// never sent again.
+    cancelled: bool,
+}
 
 /// Request to close the thin client connection.
 /// Tells the daemon to clean up ARQ state for this connection.
@@ -122,6 +141,31 @@ pub enum ReadHalf {
 pub enum WriteHalf {
     Tcp(TcpWriteHalf),
     Unix(UnixWriteHalf),
+}
+
+impl WriteHalf {
+    async fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        match self {
+            WriteHalf::Tcp(wh) => wh.write_all(buf).await,
+            WriteHalf::Unix(wh) => wh.write_all(buf).await,
+        }
+    }
+
+    async fn shutdown(&mut self) -> std::io::Result<()> {
+        match self {
+            WriteHalf::Tcp(wh) => wh.shutdown().await,
+            WriteHalf::Unix(wh) => wh.shutdown().await,
+        }
+    }
+}
+
+/// The error for a request made while there is no connection to the
+/// daemon. The request was not sent.
+fn not_connected() -> ThinClientError {
+    ThinClientError::IoError(std::io::Error::new(
+        std::io::ErrorKind::NotConnected,
+        "not connected to the client daemon",
+    ))
 }
 
 /// Wrapper for event sink receiver that automatically removes the drain when dropped
@@ -223,7 +267,9 @@ fn apply_pki_update(
 /// connection management and message processing.
 pub struct ThinClient {
     read_half: Mutex<ReadHalf>,
-    write_half: Mutex<WriteHalf>,
+    // None while there is no usable connection: after a disconnect, and on
+    // a reconnect until the session handshake and replay are done.
+    write_half: Mutex<Option<WriteHalf>>,
     config: Config,
     pki_doc: Arc<RwLock<Option<BTreeMap<Value, Value>>>>,
     // PKI documents cached by epoch, so a caller may retrieve a document
@@ -238,17 +284,16 @@ pub struct ThinClient {
     event_sink: mpsc::UnboundedSender<BTreeMap<Value, Value>>,
     drain_add: mpsc::UnboundedSender<mpsc::UnboundedSender<BTreeMap<Value, Value>>>,
     drain_remove: mpsc::UnboundedSender<mpsc::UnboundedSender<BTreeMap<Value, Value>>>,
-    // Response routing like Python implementation - keyed by query_id
-    response_channels: ResponseChannels,
-    // Instance token from the daemon for reconnect detection
+    // Requests waiting for a reply, keyed by query_id. Never held across
+    // an await.
+    pending: std::sync::Mutex<HashMap<Vec<u8>, PendingRequest>>,
+    // Instance token from the daemon, logged on reconnect
     daemon_instance_token: RwLock<Vec<u8>>,
     // Geometry the daemon supplies in its ConnectionStatusEvent during
     // the handshake. Not configured client-side; runtime state. None
     // until the first connection status event has been processed.
     sphinx_geometry: std::sync::RwLock<Option<Geometry>>,
     pigeonhole_geometry: std::sync::RwLock<Option<PigeonholeGeometry>>,
-    // In-flight StartResending requests for replay on reconnect to new daemon
-    pub(crate) in_flight_resends: Mutex<HashMap<Vec<u8>, BTreeMap<Value, Value>>>,
     // Track if daemon sent ShutdownEvent before disconnect
     received_shutdown: AtomicBool,
     // Client instance token for session resumption across reconnections
@@ -265,13 +310,10 @@ impl ThinClient {
         let (drain_add_tx, drain_add_rx) = mpsc::unbounded_channel();
         let (drain_remove_tx, drain_remove_rx) = mpsc::unbounded_channel();
 
-        // Shared response channels map
-        let response_channels = Arc::new(Mutex::new(HashMap::new()));
-
         let (read_half, write_half) = config.dial.dial().await?;
         let client = Arc::new(Self {
             read_half: Mutex::new(read_half),
-            write_half: Mutex::new(write_half),
+            write_half: Mutex::new(Some(write_half)),
             config,
             pki_doc: Arc::new(RwLock::new(None)),
             pki_doc_cache: Arc::new(RwLock::new(BTreeMap::new())),
@@ -282,11 +324,10 @@ impl ThinClient {
             event_sink: event_sink_tx,
             drain_add: drain_add_tx,
             drain_remove: drain_remove_tx,
-            response_channels,
+            pending: std::sync::Mutex::new(HashMap::new()),
             daemon_instance_token: RwLock::new(Vec::new()),
             sphinx_geometry: std::sync::RwLock::new(None),
             pigeonhole_geometry: std::sync::RwLock::new(None),
-            in_flight_resends: Mutex::new(HashMap::new()),
             received_shutdown: AtomicBool::new(false),
             instance_token: {
                 let mut token = [0u8; 16];
@@ -326,12 +367,9 @@ impl ThinClient {
         close_req.insert(Value::Text("thin_close".to_string()), close_value);
         let _ = self.send_cbor_request(close_req).await;
 
-        let mut write_half = self.write_half.lock().await;
-
-        let _ = match &mut *write_half {
-                WriteHalf::Tcp(wh) => wh.shutdown().await,
-                WriteHalf::Unix(wh) => wh.shutdown().await,
-        };
+        if let Some(mut write_half) = self.write_half.lock().await.take() {
+            let _ = write_half.shutdown().await;
+        }
 
         if let Some(worker) = self.worker_task.lock().await.take() {
                 worker.abort();
@@ -347,11 +385,9 @@ impl ThinClient {
         debug!("Disconnecting ThinClient (preserving state)...");
         self.shutdown.store(true, Ordering::Relaxed);
 
-        let mut write_half = self.write_half.lock().await;
-        let _ = match &mut *write_half {
-            WriteHalf::Tcp(wh) => wh.shutdown().await,
-            WriteHalf::Unix(wh) => wh.shutdown().await,
-        };
+        if let Some(mut write_half) = self.write_half.lock().await.take() {
+            let _ = write_half.shutdown().await;
+        }
 
         if let Some(worker) = self.worker_task.lock().await.take() {
             worker.abort();
@@ -799,17 +835,19 @@ impl ThinClient {
             return;
         }
 
-        // Route replies to response_channels based on query_id (like Python implementation)
-        // This handles *_reply messages with query_id fields
+        // Route replies to pending requests based on query_id (like Python implementation)
+        // This handles *_reply messages with query_id fields. The first
+        // reply for a query id completes the request; a duplicate, as a
+        // request sent again after a reconnect can produce, is dropped.
         for (key, value) in response.iter() {
             if let Value::Text(reply_type) = key
                 && reply_type.ends_with("_reply") {
                     if let Value::Map(reply_map) = value
                         && let Some(Value::Bytes(query_id)) = reply_map.get(&Value::Text("query_id".to_string())) {
-                            let mut channels = self.response_channels.lock().await;
-                            if let Some(sender) = channels.remove(query_id) {
+                            let entry = self.pending.lock().unwrap().remove(query_id);
+                            if let Some(entry) = entry {
                                 debug!("Routing {} to waiting caller", reply_type);
-                                let _ = sender.send(reply_map.clone());
+                                let _ = entry.reply.send(Ok(reply_map.clone()));
                                 return;
                             }
                         }
@@ -846,8 +884,10 @@ impl ThinClient {
         (None, false)
     }
 
-    /// Create a new socket connection and replace the read/write halves.
-    async fn dial(&self) -> Result<(), String> {
+    /// Create a new socket connection, replace the read half, and return
+    /// the write half. The write half is made available to callers only
+    /// once the handshake is done (see `install_connection`).
+    async fn dial(&self) -> Result<WriteHalf, String> {
         let (read_half, write_half) = self
             .config
             .dial
@@ -855,12 +895,14 @@ impl ThinClient {
             .await
             .map_err(|e| format!("{}", e))?;
         *self.read_half.lock().await = read_half;
-        *self.write_half.lock().await = write_half;
-        Ok(())
+        Ok(write_half)
     }
 
-    /// Send SessionToken to the daemon and read SessionTokenReply.
-    async fn send_session_token(&self) -> Result<(), String> {
+    /// Send SessionToken to the daemon and read SessionTokenReply. Writes
+    /// to `write_half` when given (a reconnect, before the connection is
+    /// installed), else through `send_cbor_request`. Returns whether the
+    /// daemon resumed this client's session.
+    async fn send_session_token(&self, write_half: Option<&mut WriteHalf>) -> Result<bool, String> {
         let mut inner = BTreeMap::new();
         inner.insert(
             Value::Text("client_instance_token".to_string()),
@@ -871,16 +913,23 @@ impl ThinClient {
             Value::Text("session_token".to_string()),
             Value::Map(inner),
         );
-        self.send_cbor_request(request).await.map_err(|e| format!("{}", e))?;
+        match write_half {
+            Some(wh) => {
+                let frame = encode_frame(request).map_err(|e| format!("{}", e))?;
+                wh.write_all(&frame).await.map_err(|e| format!("{}", e))?;
+            }
+            None => self.send_cbor_request(request).await.map_err(|e| format!("{}", e))?,
+        }
 
         let response = self.recv_until("session_token_reply").await?;
+        let mut resumed = false;
         if let Some(Value::Map(reply)) = response.get(&Value::Text("session_token_reply".to_string())) {
-            let resumed = reply.get(&Value::Text("resumed".to_string()))
+            resumed = reply.get(&Value::Text("resumed".to_string()))
                 .and_then(|v| if let Value::Bool(b) = v { Some(*b) } else { None })
                 .unwrap_or(false);
             debug!("Session token reply: resumed={}", resumed);
         }
-        Ok(())
+        Ok(resumed)
     }
 
     /// Read until the daemon sends the message named by key. The daemon
@@ -903,27 +952,31 @@ impl ThinClient {
     }
 
     /// Attempt to reconnect to the daemon with exponential backoff.
-    /// Returns true on success, false if shutdown was requested.
-    async fn reconnect(&self) -> bool {
+    /// Returns the new connection's write half and whether the daemon
+    /// resumed this client's session, or None if shutdown was requested.
+    async fn reconnect(&self) -> Option<(WriteHalf, bool)> {
         let mut delay = std::time::Duration::from_secs(1);
         let max_delay = std::time::Duration::from_secs(60);
 
         loop {
             if self.shutdown.load(Ordering::Relaxed) {
-                return false;
+                return None;
             }
 
             tokio::time::sleep(delay).await;
             if self.shutdown.load(Ordering::Relaxed) {
-                return false;
+                return None;
             }
 
             debug!("Attempting to reconnect to daemon via {:?}", self.config.dial);
-            if let Err(e) = self.dial().await {
-                error!("Reconnect failed: {}", e);
-                delay = std::cmp::min(delay * 2, max_delay);
-                continue;
-            }
+            let mut write_half = match self.dial().await {
+                Ok(write_half) => write_half,
+                Err(e) => {
+                    error!("Reconnect failed: {}", e);
+                    delay = std::cmp::min(delay * 2, max_delay);
+                    continue;
+                }
+            };
 
             // Handshake: ConnectionStatusEvent then NewPKIDocumentEvent
             if let Err(e) = self.recv_until("connection_status_event").await {
@@ -937,25 +990,68 @@ impl ThinClient {
                 continue;
             }
 
-            if let Err(e) = self.send_session_token().await {
-                error!("Reconnect handshake failed (SessionToken): {}", e);
-                delay = std::cmp::min(delay * 2, max_delay);
-                continue;
-            }
+            let resumed = match self.send_session_token(Some(&mut write_half)).await {
+                Ok(resumed) => resumed,
+                Err(e) => {
+                    error!("Reconnect handshake failed (SessionToken): {}", e);
+                    delay = std::cmp::min(delay * 2, max_delay);
+                    continue;
+                }
+            };
 
-            debug!("Reconnected to daemon (connected={})", self.is_connected());
-            return true;
+            debug!("Reconnected to daemon (connected={}, resumed={})", self.is_connected(), resumed);
+            return Some((write_half, resumed));
         }
     }
 
-    /// Replay in-flight resend requests after reconnecting to a new daemon instance.
-    async fn replay_in_flight_resends(&self) {
-        let resends = self.in_flight_resends.lock().await;
-        for request in resends.values() {
-            if let Err(e) = self.send_cbor_request(request.clone()).await {
-                error!("Failed to replay in-flight request: {}", e);
+    /// Makes a reconnected, handshaken connection available to callers.
+    ///
+    /// Every pending request that was not cancelled is first sent again
+    /// with its original bytes, whether or not the daemon instance changed
+    /// or the session was resumed: a request written into a socket that
+    /// failed may never have been read, and a reply the daemon wrote as
+    /// the old connection closed may have been lost. The first reply for a
+    /// query id completes the request and a duplicate is dropped. This is
+    /// the replay-after-every-reconnect contract of the Python client.
+    ///
+    /// When the session was not resumed no daemon holds this client's
+    /// operations any more, so a cancelled operation can never be
+    /// answered; it ends with `StartResendingCancelled` here.
+    ///
+    /// The write lock is held throughout, so a caller's request is written
+    /// after the replayed ones, never before the session token.
+    async fn install_connection(&self, mut write_half: WriteHalf, resumed: bool) {
+        let mut slot = self.write_half.lock().await;
+        let frames = {
+            let mut pending = self.pending.lock().unwrap();
+            if !resumed {
+                let cancelled: Vec<Vec<u8>> = pending
+                    .iter()
+                    .filter(|(_, p)| p.cancelled)
+                    .map(|(query_id, _)| query_id.clone())
+                    .collect();
+                for query_id in cancelled {
+                    if let Some(entry) = pending.remove(&query_id) {
+                        let _ = entry.reply.send(Err(ThinClientError::StartResendingCancelled));
+                    }
+                }
+            }
+            pending
+                .values()
+                .filter(|p| !p.cancelled)
+                .map(|p| p.frame.clone())
+                .collect::<Vec<_>>()
+        };
+        debug!("Replaying {} pending request(s) after reconnect (resumed={})", frames.len(), resumed);
+        for frame in &frames {
+            if let Err(e) = write_half.write_all(frame).await {
+                // Dropping the write half closes it; the reader sees the
+                // connection end and reconnects again.
+                error!("Failed to replay a pending request: {}", e);
+                return;
             }
         }
+        *slot = Some(write_half);
     }
 
     async fn worker_loop(&self) {
@@ -971,7 +1067,7 @@ impl ThinClient {
             error!("Initial handshake failed (NewPKIDocumentEvent): {}", e);
             return;
         }
-        if let Err(e) = self.send_session_token().await {
+        if let Err(e) = self.send_session_token(None).await {
             error!("Initial handshake failed (SessionToken): {}", e);
             return;
         }
@@ -991,7 +1087,10 @@ impl ThinClient {
             let err_msg = disconnect_err.unwrap();
             debug!("Disconnected from daemon (graceful={}): {}", graceful, err_msg);
 
-            // Save previous instance token before reconnecting
+            // Callers fail fast while there is no connection; requests
+            // already pending stay pending and are sent again below.
+            *self.write_half.lock().await = None;
+
             let prev_token = self.daemon_instance_token.read().await.clone();
 
             // Invoke on_daemon_disconnected callback
@@ -1000,17 +1099,14 @@ impl ThinClient {
             }
 
             // Attempt reconnect with backoff
-            if !self.reconnect().await {
+            let Some((write_half, resumed)) = self.reconnect().await else {
                 debug!("Worker loop exiting due to shutdown during reconnect.");
                 break;
-            }
+            };
 
-            // Compare instance tokens: if different, replay in-flight resends
-            let new_token = self.daemon_instance_token.read().await.clone();
-            if !prev_token.is_empty() && prev_token != new_token {
-                debug!("Daemon instance changed, replaying in-flight resends.");
-                self.replay_in_flight_resends().await;
-            }
+            let new_instance = *self.daemon_instance_token.read().await != prev_token;
+            debug!("Reconnected (new daemon instance={}, resumed={})", new_instance, resumed);
+            self.install_connection(write_half, resumed).await;
         }
 
         debug!("Worker loop exited.");
@@ -1071,20 +1167,17 @@ impl ThinClient {
     }
 
     pub(crate) async fn send_cbor_request(&self, request: BTreeMap<Value, Value>) -> Result<(), ThinClientError> {
-        let encoded_request = serde_cbor::to_vec(&serde_cbor::Value::Map(request))?;
-        let length_prefix = (encoded_request.len() as u32).to_be_bytes();
+        let frame = encode_frame(request)?;
 
-        let mut write_half = self.write_half.lock().await;
-
-        match &mut *write_half {
-                WriteHalf::Tcp(wh) => {
-            wh.write_all(&length_prefix).await?;
-            wh.write_all(&encoded_request).await?;
-                }
-                WriteHalf::Unix(wh) => {
-            wh.write_all(&length_prefix).await?;
-            wh.write_all(&encoded_request).await?;
-                }
+        let mut slot = self.write_half.lock().await;
+        let Some(write_half) = slot.as_mut() else {
+            return Err(not_connected());
+        };
+        if let Err(e) = write_half.write_all(&frame).await {
+            // The connection is broken: close our side so the reader sees
+            // it end, and fail fast until the reconnect.
+            *slot = None;
+            return Err(e.into());
         }
 
         debug!("✅ Request sent successfully.");
@@ -1093,38 +1186,107 @@ impl ThinClient {
 
     /// Send a CBOR request and wait for a reply with the matching query_id.
     /// This uses direct response routing via query_id (like Python's _send_and_wait).
+    ///
+    /// Without a connection the request is not sent and the call fails
+    /// with a `NotConnected` I/O error. Once sent, the request stays
+    /// pending until its reply arrives: if the connection fails first it
+    /// is sent again after the reconnect.
     pub(crate) async fn send_and_wait_direct(&self, query_id: Vec<u8>, request: BTreeMap<Value, Value>) -> Result<BTreeMap<Value, Value>, ThinClientError> {
-        // Create oneshot channel for receiving the reply
+        self.send_and_wait(query_id, request, None, false).await
+    }
+
+    /// Like `send_and_wait_direct`, for a StartResending* operation that a
+    /// cancellation names by `resend_key`.
+    pub(crate) async fn send_and_wait_resend(&self, query_id: Vec<u8>, request: BTreeMap<Value, Value>, resend_key: Vec<u8>) -> Result<BTreeMap<Value, Value>, ThinClientError> {
+        self.send_and_wait(query_id, request, Some(resend_key), false).await
+    }
+
+    /// Sends a cancellation of the StartResending* operations named by
+    /// `resend_key` and waits for the daemon to acknowledge it.
+    ///
+    /// The operations are marked cancelled first, so they are never sent
+    /// again after a reconnect. Unlike other requests, a cancellation made
+    /// while there is no connection is kept and sent once the client has
+    /// reconnected, because the daemon may still hold the operation. The
+    /// daemon answers a cancelled operation before it acknowledges the
+    /// cancellation, so an operation still waiting after the
+    /// acknowledgement lost that answer, and `finish_cancelled` ends it.
+    ///
+    /// Returns the acknowledgement and the query ids of the operations it
+    /// cancelled.
+    pub(crate) async fn send_and_wait_cancel(&self, query_id: Vec<u8>, request: BTreeMap<Value, Value>, resend_key: &[u8]) -> Result<(BTreeMap<Value, Value>, Vec<Vec<u8>>), ThinClientError> {
+        let cancelled: Vec<Vec<u8>> = {
+            let mut pending = self.pending.lock().unwrap();
+            pending
+                .iter_mut()
+                .filter(|(_, p)| p.resend_key.as_deref() == Some(resend_key))
+                .map(|(original, p)| {
+                    p.cancelled = true;
+                    original.clone()
+                })
+                .collect()
+        };
+        let reply = self.send_and_wait(query_id, request, None, true).await?;
+        Ok((reply, cancelled))
+    }
+
+    /// Whether a connection is installed for callers to write to.
+    #[cfg(test)]
+    pub(crate) async fn has_connection(&self) -> bool {
+        self.write_half.lock().await.is_some()
+    }
+
+    /// The number of requests waiting for a reply.
+    #[cfg(test)]
+    pub(crate) fn pending_count(&self) -> usize {
+        self.pending.lock().unwrap().len()
+    }
+
+    /// Ends operations whose cancellation the daemon acknowledged but which
+    /// are still waiting, with `StartResendingCancelled`.
+    pub(crate) fn finish_cancelled(&self, cancelled: &[Vec<u8>]) {
+        let mut pending = self.pending.lock().unwrap();
+        for query_id in cancelled {
+            if let Some(entry) = pending.remove(query_id) {
+                let _ = entry.reply.send(Err(ThinClientError::StartResendingCancelled));
+            }
+        }
+    }
+
+    async fn send_and_wait(&self, query_id: Vec<u8>, request: BTreeMap<Value, Value>, resend_key: Option<Vec<u8>>, send_when_connected: bool) -> Result<BTreeMap<Value, Value>, ThinClientError> {
+        let frame = encode_frame(request)?;
         let (tx, rx) = oneshot::channel();
 
-        // Register the channel BEFORE sending the request (like Python)
+        // Register BEFORE sending the request (like Python), and register
+        // and write under the write lock: a reconnect sends pending requests
+        // again under the same lock, so it either sees this request or
+        // installs the connection this request is then written to.
         {
-            let mut channels = self.response_channels.lock().await;
-            channels.insert(query_id.clone(), tx);
+            let mut slot = self.write_half.lock().await;
+            if slot.is_none() && !send_when_connected {
+                return Err(not_connected());
+            }
+            self.pending.lock().unwrap().insert(query_id.clone(), PendingRequest {
+                reply: tx,
+                frame: frame.clone(),
+                resend_key,
+                cancelled: false,
+            });
+            if let Some(write_half) = slot.as_mut()
+                && let Err(e) = write_half.write_all(&frame).await {
+                    // The connection is broken. The request stays pending
+                    // and is sent again after the reconnect.
+                    debug!("send_and_wait: write failed, waiting for reconnect: {}", e);
+                    *slot = None;
+                }
         }
 
-        // Send the request
-        if let Err(e) = self.send_cbor_request(request).await {
-            // Clean up on failure
-            let mut channels = self.response_channels.lock().await;
-            channels.remove(&query_id);
-            return Err(e);
-        }
-
-        debug!("send_and_wait_direct: request sent, waiting for reply with query_id {:?}", &query_id[..std::cmp::min(8, query_id.len())]);
+        debug!("send_and_wait: waiting for reply with query_id {:?}", &query_id[..std::cmp::min(8, query_id.len())]);
 
         // Wait for the reply (no timeout - block forever like Go/Python)
         match rx.await {
-            Ok(reply) => {
-                debug!("send_and_wait_direct: received reply");
-                Ok(reply)
-            }
-            Err(_) => {
-                // Channel was dropped without sending - clean up
-                let mut channels = self.response_channels.lock().await;
-                channels.remove(&query_id);
-                Err(ThinClientError::Other("Response channel closed without reply".to_string()))
-            }
+            Ok(result) => result,
+            Err(_) => Err(ThinClientError::Other("Response channel closed without reply".to_string())),
         }
     }
 
@@ -1239,6 +1401,16 @@ impl ThinClient {
         }
     }
 
+}
+
+/// Encode a request as one wire frame: a 4-byte big-endian length prefix
+/// followed by the CBOR body.
+fn encode_frame(request: BTreeMap<Value, Value>) -> Result<Vec<u8>, ThinClientError> {
+    let body = serde_cbor::to_vec(&Value::Map(request))?;
+    let mut frame = Vec::with_capacity(4 + body.len());
+    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&body);
+    Ok(frame)
 }
 
 #[cfg(test)]
