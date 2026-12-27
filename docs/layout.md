@@ -11,7 +11,8 @@ thin_client/
 │   │   ├── unix.rs                 Abstract Unix domain socket transport.
 │   │   └── tcp.rs                  TCP transport (used by the docker mixnet).
 │   ├── helpers.rs                  PKI document utilities (find_services, pretty print).
-│   └── error.rs                    Error types and error code translation.
+│   ├── error.rs                    Error types and error code translation.
+│   └── lifecycle_tests.rs          Tests against a scripted local daemon: reconnect, cancellation, shutdown.
 ├── katzenpost_thinclient/          Python thin client (PyPI: katzenpost_thinclient)
 │   ├── __init__.py                 Public API and module docstring.
 │   ├── core.py                     ThinClient and Config; replica error types.

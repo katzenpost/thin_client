@@ -33,6 +33,9 @@ pub mod pigeonhole;
 pub mod helpers;
 pub mod transport;
 
+#[cfg(test)]
+mod lifecycle_tests;
+
 // ========================================================================
 // Re-exports for public API
 // ========================================================================

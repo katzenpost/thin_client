@@ -972,22 +972,11 @@ impl ThinClient {
         let mut request = BTreeMap::new();
         request.insert(Value::Text("start_resending_encrypted_message".to_string()), request_value);
 
-        // Track in-flight request for replay on reconnect to new daemon instance
-        let tracking_key = envelope_hash.to_vec();
-        self.in_flight_resends.lock().await.insert(tracking_key.clone(), request.clone());
-
         // Use direct response routing (like Python's _send_and_wait)
-        // This blocks until the daemon sends a reply with matching query_id
-        let reply_map = match self.send_and_wait_direct(query_id, request).await {
-            Ok(reply) => {
-                self.in_flight_resends.lock().await.remove(&tracking_key);
-                reply
-            }
-            Err(e) => {
-                self.in_flight_resends.lock().await.remove(&tracking_key);
-                return Err(e);
-            }
-        };
+        // This blocks until the daemon sends a reply with matching query_id.
+        // The request stays pending, and is sent again after a reconnect,
+        // until it is answered or cancelled by envelope hash.
+        let reply_map = self.send_and_wait_resend(query_id, request, envelope_hash.to_vec()).await?;
 
         // Parse the reply
         let reply: StartResendingEncryptedMessageReply = serde_cbor::value::from_value(Value::Map(reply_map))
@@ -1014,21 +1003,22 @@ impl ThinClient {
     /// caller returns an error, and the operation is removed from
     /// in-flight tracking so it is not replayed after a reconnect.
     ///
+    /// The cancellation is sent whether or not the daemon is connected to
+    /// the mixnet: the daemon cancels locally, and it may hold the
+    /// operation while offline. Without a connection to the daemon itself,
+    /// the cancellation is sent once the client has reconnected, and this
+    /// call waits for that.
+    ///
     /// # Arguments
     /// * `envelope_hash` - Hash of the courier envelope to cancel
     ///
     /// # Returns
-    /// * `Ok(())` on success
+    /// * `Ok(())` once the daemon has acknowledged the cancellation; a
+    ///   blocked `start_resending_encrypted_message` call has then ended,
+    ///   with `StartResendingCancelled` or with its result if it completed
+    ///   first
     /// * `Err(ThinClientError)` on failure
     pub async fn cancel_resending_encrypted_message(&self, envelope_hash: &[u8; 32]) -> Result<(), ThinClientError> {
-        // Remove from in-flight tracking so it won't be replayed on reconnect
-        self.in_flight_resends.lock().await.remove(&envelope_hash.to_vec());
-
-        // If disconnected, just remove from tracking — daemon has no state to cancel
-        if !self.is_connected() {
-            return Ok(());
-        }
-
         let query_id = Self::new_query_id();
 
         let request_inner = CancelResendingEncryptedMessageRequest {
@@ -1042,7 +1032,7 @@ impl ThinClient {
         let mut request = BTreeMap::new();
         request.insert(Value::Text("cancel_resending_encrypted_message".to_string()), request_value);
 
-        let reply_map = self.send_and_wait_direct(query_id, request).await?;
+        let (reply_map, cancelled) = self.send_and_wait_cancel(query_id, request, &envelope_hash[..]).await?;
 
         let reply: CancelResendingEncryptedMessageReply = serde_cbor::value::from_value(Value::Map(reply_map))
             .map_err(ThinClientError::CborError)?;
@@ -1051,6 +1041,7 @@ impl ThinClient {
             return Err(ThinClientError::Other(format!("cancel_resending_encrypted_message failed with error code: {}", reply.error_code)));
         }
 
+        self.finish_cancelled(&cancelled);
         Ok(())
     }
 
@@ -1184,19 +1175,9 @@ impl ThinClient {
         let mut request = BTreeMap::new();
         request.insert(Value::Text("start_resending_copy_command".to_string()), request_value);
 
-        // Track in-flight request for replay on reconnect to new daemon instance
-        self.in_flight_resends.lock().await.insert(tracking_key.clone(), request.clone());
-
-        let reply_map = match self.send_and_wait_direct(query_id, request).await {
-            Ok(reply) => {
-                self.in_flight_resends.lock().await.remove(&tracking_key);
-                reply
-            }
-            Err(e) => {
-                self.in_flight_resends.lock().await.remove(&tracking_key);
-                return Err(e);
-            }
-        };
+        // The request stays pending, and is sent again after a reconnect,
+        // until it is answered or cancelled by write cap hash.
+        let reply_map = self.send_and_wait_resend(query_id, request, tracking_key).await?;
 
         let reply: StartResendingCopyCommandReply = serde_cbor::value::from_value(Value::Map(reply_map))
             .map_err(ThinClientError::CborError)?;
@@ -1215,21 +1196,21 @@ impl ThinClient {
     /// capability), and the operation is removed from in-flight tracking
     /// so it is not replayed after a reconnect.
     ///
+    /// The cancellation is sent whether or not the daemon is connected to
+    /// the mixnet: the daemon cancels locally, and it may hold the
+    /// operation while offline. Without a connection to the daemon itself,
+    /// the cancellation is sent once the client has reconnected, and this
+    /// call waits for that.
+    ///
     /// # Arguments
     /// * `write_cap_hash` - Hash of the WriteCap used in start_resending_copy_command
     ///
     /// # Returns
-    /// * `Ok(())` on success
+    /// * `Ok(())` once the daemon has acknowledged the cancellation; a
+    ///   blocked `start_resending_copy_command` call has then ended, with
+    ///   `StartResendingCancelled` or with its result if it completed first
     /// * `Err(ThinClientError)` on failure
     pub async fn cancel_resending_copy_command(&self, write_cap_hash: &[u8; 32]) -> Result<(), ThinClientError> {
-        // Remove from in-flight tracking so it won't be replayed on reconnect
-        self.in_flight_resends.lock().await.remove(&write_cap_hash.to_vec());
-
-        // If disconnected, just remove from tracking — daemon has no state to cancel
-        if !self.is_connected() {
-            return Ok(());
-        }
-
         let query_id = Self::new_query_id();
 
         let request_inner = CancelResendingCopyCommandRequest {
@@ -1243,7 +1224,7 @@ impl ThinClient {
         let mut request = BTreeMap::new();
         request.insert(Value::Text("cancel_resending_copy_command".to_string()), request_value);
 
-        let reply_map = self.send_and_wait_direct(query_id, request).await?;
+        let (reply_map, cancelled) = self.send_and_wait_cancel(query_id, request, &write_cap_hash[..]).await?;
 
         let reply: CancelResendingCopyCommandReply = serde_cbor::value::from_value(Value::Map(reply_map))
             .map_err(ThinClientError::CborError)?;
@@ -1252,6 +1233,7 @@ impl ThinClient {
             return Err(ThinClientError::Other(format!("cancel_resending_copy_command failed with error code: {}", reply.error_code)));
         }
 
+        self.finish_cancelled(&cancelled);
         Ok(())
     }
 
