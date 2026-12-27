@@ -238,6 +238,10 @@ const MAX_CACHED_EPOCHS: u64 = 5;
 /// How many messages to read while waiting for one leg of the handshake.
 const MAX_HANDSHAKE_MESSAGES: usize = 16;
 
+/// How long `stop` waits for its thin_close to be written before it
+/// abandons the connection.
+const THIN_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Reads the `Epoch` field from a forwarded PKI document. The daemon
 /// serialises the Go struct field in PascalCase, so the CBOR key is
 /// `Epoch` and the value is a non-negative integer.
@@ -396,23 +400,27 @@ impl ThinClient {
         /// Stop our async worker task and disconnect the thin client.
         /// Sends a thin_close message to the daemon so it can clean up
         /// ARQ state for this connection before disconnecting.
+        ///
+        /// Shutdown is local and bounded: the thin_close is given
+        /// `THIN_CLOSE_TIMEOUT` to be written, after which blocked I/O is
+        /// abandoned. Every task the client owns is stopped and joined, and
+        /// every call still waiting ends with `ThinClientError::Shutdown`,
+        /// as do calls made afterwards. Completing shutdown does not mean
+        /// the daemon cancelled or erased work it had already accepted.
         pub async fn stop(&self) {
         debug!("Stopping ThinClient...");
 
         self.shutdown.store(true, Ordering::Relaxed);
 
         // Send thin_close to the daemon before shutting down the socket.
-        // Best effort — the socket may already be closed.
+        // Best effort — the socket may already be closed, or the writer
+        // stalled behind a frame the daemon is not reading.
         let close_value = serde_cbor::value::to_value(&ThinCloseRequest {}).unwrap();
         let mut close_req = BTreeMap::new();
         close_req.insert(Value::Text("thin_close".to_string()), close_value);
-        let _ = self.send_cbor_request(close_req).await;
+        let _ = tokio::time::timeout(THIN_CLOSE_TIMEOUT, self.send_cbor_request(close_req)).await;
 
-        self.close_writer().await;
-
-        if let Some(worker) = self.worker_task.lock().await.take() {
-                worker.abort();
-        }
+        self.shut_down().await;
 
         debug!("✅ ThinClient stopped.");
     }
@@ -420,16 +428,39 @@ impl ThinClient {
     /// Disconnect from the daemon without sending thin_close.
     /// The daemon preserves all state for this client's app ID, allowing
     /// the client to reconnect and resume with the same session token.
+    ///
+    /// As with `stop`, every task the client owns is stopped and joined,
+    /// and every call still waiting ends with `ThinClientError::Shutdown`.
     pub async fn disconnect(&self) {
         debug!("Disconnecting ThinClient (preserving state)...");
         self.shutdown.store(true, Ordering::Relaxed);
 
-        self.close_writer().await;
-
-        if let Some(worker) = self.worker_task.lock().await.take() {
-            worker.abort();
-        }
+        self.shut_down().await;
         debug!("ThinClient disconnected (state preserved).");
+    }
+
+    /// Stops and joins every task the client owns, then ends every call
+    /// still waiting with `ThinClientError::Shutdown`. The shutdown flag
+    /// must already be set, so no call can register after the drain.
+    async fn shut_down(&self) {
+        // The worker first, so it cannot install a new writer behind us.
+        let worker = self.worker_task.lock().await.take();
+        if let Some(worker) = worker {
+            worker.abort();
+            let _ = worker.await;
+        }
+        // Aborting the writer abandons a write blocked on a daemon that has
+        // stopped reading.
+        self.close_writer().await;
+        let event_sink_task = self.event_sink_task.lock().await.take();
+        if let Some(task) = event_sink_task {
+            task.abort();
+            let _ = task.await;
+        }
+        let pending: Vec<PendingRequest> = self.pending.lock().unwrap().drain().map(|(_, p)| p).collect();
+        for entry in pending {
+            let _ = entry.reply.send(Err(ThinClientError::Shutdown));
+        }
     }
 
     /// Returns `true` if the daemon is currently connected to the mixnet.
@@ -1102,8 +1133,20 @@ impl ThinClient {
     /// Queues a frame on the current connection's writer.
     fn queue_frame(&self, frame: Vec<u8>, done: Option<oneshot::Sender<std::io::Result<()>>>) -> Result<(), ThinClientError> {
         let slot = self.writer.lock().unwrap();
-        let writer = slot.as_ref().ok_or_else(not_connected)?;
+        let Some(writer) = slot.as_ref() else {
+            return Err(self.no_connection_error());
+        };
         writer.jobs.send(WriteJob { frame, done }).map_err(|_| not_connected())
+    }
+
+    /// The error for a call made without a connection: `Shutdown` once the
+    /// client is stopping, else a `NotConnected` I/O error.
+    fn no_connection_error(&self) -> ThinClientError {
+        if self.shutdown.load(Ordering::Relaxed) {
+            ThinClientError::Shutdown
+        } else {
+            not_connected()
+        }
     }
 
     async fn worker_loop(&self) {
@@ -1228,8 +1271,8 @@ impl ThinClient {
         match written.await {
             Ok(result) => result?,
             // The writer stopped before reaching the frame: the connection
-            // was lost and the frame was not written.
-            Err(_) => return Err(not_connected()),
+            // was lost, or the client stopped, and the frame was not written.
+            Err(_) => return Err(self.no_connection_error()),
         }
 
         debug!("✅ Request sent successfully.");
@@ -1315,6 +1358,11 @@ impl ThinClient {
         // or installs the writer this request is then queued on.
         {
             let slot = self.writer.lock().unwrap();
+            // Checked under the writer lock, which shutdown takes before it
+            // ends pending calls, so a call either is ended or never waits.
+            if self.shutdown.load(Ordering::Relaxed) {
+                return Err(ThinClientError::Shutdown);
+            }
             if slot.is_none() && !send_when_connected {
                 return Err(not_connected());
             }
@@ -1437,6 +1485,9 @@ impl ThinClient {
                                         return Ok(payload.clone());
                                     }
                         // Not our reply, keep waiting
+                    }
+                    None if self.shutdown.load(Ordering::Relaxed) => {
+                        return Err(ThinClientError::Shutdown);
                     }
                     None => {
                         return Err(ThinClientError::OfflineMode("event sink closed".to_string()));

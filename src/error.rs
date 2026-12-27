@@ -106,6 +106,11 @@ pub enum ThinClientError {
     /// supplied timeout. The message may still have been sent and may still
     /// elicit a reply that is later dropped.
     Timeout(String),
+    /// The thin client was stopped (`stop` or `disconnect`) while the call
+    /// was waiting, or before it was made. This says nothing about work the
+    /// daemon already accepted: an operation sent before the stop may still
+    /// complete, or may have been dropped by the daemon.
+    Shutdown,
     /// A miscellaneous error carrying a free-form description. Used when no
     /// more specific variant applies, including unknown daemon error codes.
     Other(String),
@@ -184,6 +189,7 @@ impl fmt::Display for ThinClientError {
             ThinClientError::CourierInvalidEnvelope => write!(f, "Courier rejected the envelope as malformed"),
             ThinClientError::CourierInvalidEpoch => write!(f, "Courier rejected the envelope: replica epoch outside tolerance window"),
             ThinClientError::Timeout(msg) => write!(f, "Timeout: {}", msg),
+            ThinClientError::Shutdown => write!(f, "Thin client stopped"),
             ThinClientError::Other(msg) => write!(f, "Error: {}", msg),
         }
     }

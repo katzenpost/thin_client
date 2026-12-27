@@ -564,3 +564,44 @@ async fn dropped_send_leaves_no_partial_frame() {
     within(second).await.unwrap().unwrap();
     client.stop().await;
 }
+
+/// Finding 5: with the write path stalled behind a frame the daemon is not
+/// reading and several calls waiting, `stop()` completes in bounded time,
+/// every waiter ends with `Shutdown`, no task the client owns survives,
+/// and a later call fails at once.
+#[tokio::test]
+async fn stop_is_bounded_and_ends_every_waiter() {
+    let daemon = MockDaemon::new();
+    let (client, conn) = connect(&daemon, true).await;
+
+    // The daemon never reads again, so this write stalls the writer.
+    let big = vec![0u8; 4 * 1024 * 1024];
+    let c = client.clone();
+    let stalled = tokio::spawn(async move { c.send_message_without_reply(&big, vec![1; 32], vec![2; 16]).await });
+    let waiters: Vec<_> = (0..3u8)
+        .map(|i| {
+            let c = client.clone();
+            tokio::spawn(async move { c.next_message_box_index(&[i; 8]).await })
+        })
+        .collect();
+    let resend = Resend::Encrypted.start(&client);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(client.pending_count(), 4);
+
+    within(client.stop()).await;
+
+    for waiter in waiters {
+        let outcome = within(waiter).await.unwrap();
+        assert!(matches!(outcome, Err(ThinClientError::Shutdown)), "{:?}", outcome);
+    }
+    let outcome = within(resend).await.unwrap();
+    assert!(matches!(outcome, Err(ThinClientError::Shutdown)), "{:?}", outcome);
+    assert!(within(stalled).await.unwrap().is_err());
+    assert_eq!(client.pending_count(), 0);
+
+    // The worker and event sink tasks held the other references.
+    assert_eq!(Arc::strong_count(&client), 1, "a client-owned task is still running");
+    let outcome = client.next_message_box_index(&[0u8; 8]).await;
+    assert!(matches!(outcome, Err(ThinClientError::Shutdown)), "{:?}", outcome);
+    drop(conn);
+}
